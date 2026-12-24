@@ -1,0 +1,39 @@
+# Dokumen perencanaan — repo PRIVATE terpisah (RasyaXDimas/C-FIT_Docs).
+# JANGAN hapus baris ini: tanpa baris ini seluruh project-docs/ ikut ter-commit ke repo public.
+project-docs/
+
+# Secret
+.env
+.env.*
+!.env.example
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+*.tsbuildinfo
+next-env.d.ts
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Test & coverage
+coverage/
+playwright-report/
+test-results/
+
+# Scratch agen AI
+.scratch/
+
+# OS & editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Berkas sementara
+tmp/

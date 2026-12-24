@@ -1,0 +1,2 @@
+# Dockerfile, shell, dan Prettier butuh LF, termasuk saat repo di-clone di Windows.
+* text=auto eol=lf
