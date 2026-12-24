@@ -23,6 +23,15 @@ model User {
   updatedAt     DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
   accounts      Account[]
   sessions      Session[]
+  cvDocuments   CvDocument[]
+  cvVersions    CvVersion[]
+  cvReviews     CvReview[]
+  critiqueItems CritiqueItem[]
+  intakeProfile IntakeProfile?
+  jobPostings   JobPosting[]
+  analysisRuns  AnalysisRun[]
+  jobSearches   JobSearch[]
+  scrapeRuns    ScrapeRun[]
 
   @@map("users")
 }
@@ -57,4 +66,313 @@ model Session {
 
   @@index([userId])
   @@map("sessions")
+}
+
+model CvDocument {
+  id                     String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId                 String    @map("user_id") @db.Uuid
+  /// PII: file names often carry a person's name. Never log it.
+  originalFilename       String    @map("original_filename")
+  /// `pdf`, `png`, `jpg` or `jpeg`, decided by magic bytes.
+  sourceFormat           String    @map("source_format")
+  sizeBytes              Int       @map("size_bytes")
+  /// `active` or `archived`. A partial unique index allows one `active` row per user.
+  status                 String    @default("active")
+  detectedRole           String?   @map("detected_role")
+  detectedRoleConfidence Int?      @map("detected_role_confidence") @db.SmallInt
+  /// Set once from the detection on v1 and never changed afterwards (U-20).
+  isTech                 Boolean?  @map("is_tech")
+  preferredRole          String?   @map("preferred_role")
+  /// PII: free text for a non-tech CV.
+  preferredRoleText      String?   @map("preferred_role_text")
+  roleConfirmedAt        DateTime? @map("role_confirmed_at") @db.Timestamptz(3)
+  lockedAt               DateTime? @map("locked_at") @db.Timestamptz(3)
+  archivedAt             DateTime? @map("archived_at") @db.Timestamptz(3)
+  uploadedAt             DateTime  @default(now()) @map("uploaded_at") @db.Timestamptz(3)
+  binaryDeletedAt        DateTime? @map("binary_deleted_at") @db.Timestamptz(3)
+  createdAt              DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt              DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+  user                   User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  versions               CvVersion[]
+
+  @@index([userId, status])
+  @@map("cv_documents")
+}
+
+model CvVersion {
+  id                     String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  cvDocumentId           String     @map("cv_document_id") @db.Uuid
+  userId                 String     @map("user_id") @db.Uuid
+  versionNumber          Int        @map("version_number") @db.SmallInt
+  /// `precise` (text PDF) or `approximate` (OCR).
+  fidelity               String
+  /// PII: the whole CV, AES-256-GCM. Only `src/lib/crypto.ts` reads or writes these four columns.
+  renderedHtmlCiphertext Bytes      @map("rendered_html_ciphertext")
+  renderedHtmlIv         String     @map("rendered_html_iv")
+  renderedHtmlTag        String     @map("rendered_html_tag")
+  renderedHtmlKeyVersion String     @default("v1") @map("rendered_html_key_version")
+  /// Geometry only, never CV text.
+  layoutMetrics          Json       @default("{}") @map("layout_metrics")
+  parseStatus            String     @default("pending") @map("parse_status")
+  parseConfidence        Int?       @map("parse_confidence") @db.SmallInt
+  parseFailureReason     String?    @map("parse_failure_reason")
+  createdAt              DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt              DateTime   @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+  cvDocument             CvDocument @relation(fields: [cvDocumentId], references: [id], onDelete: Cascade)
+  user                   User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  review                 CvReview?
+  evaluatedItems         CritiqueItem[]
+  analysisRuns           AnalysisRun[]
+  jobSearches            JobSearch[]
+
+  @@unique([cvDocumentId, versionNumber])
+  @@index([cvDocumentId])
+  @@index([userId, createdAt(sort: Desc)])
+  @@map("cv_versions")
+}
+
+model CvReview {
+  id               String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  cvVersionId      String     @unique @map("cv_version_id") @db.Uuid
+  userId           String     @map("user_id") @db.Uuid
+  previousReviewId String?    @map("previous_review_id") @db.Uuid
+  /// A copy, not a pointer: an old review must stay explainable.
+  targetRole       String     @map("target_role")
+  /// 0 to 100, from Jev only. Null until `status` is `done`.
+  rating           Int?       @db.SmallInt
+  /// `pending`, `done` or `failed`.
+  status           String     @default("pending")
+  /// PII: quotes the CV.
+  summary          String?
+  scoringModel     String?    @map("scoring_model")
+  latencyMs        Int?       @map("latency_ms")
+  failureReason    String?    @map("failure_reason")
+  createdAt        DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime   @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+  cvVersion        CvVersion  @relation(fields: [cvVersionId], references: [id], onDelete: Cascade)
+  user             User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  previousReview   CvReview?  @relation("ReviewChain", fields: [previousReviewId], references: [id], onDelete: SetNull)
+  nextReviews      CvReview[] @relation("ReviewChain")
+  markers          Marker[]
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([previousReviewId])
+  @@map("cv_reviews")
+}
+
+model Marker {
+  id                   String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  cvReviewId           String   @map("cv_review_id") @db.Uuid
+  parentMarkerId       String?  @map("parent_marker_id") @db.Uuid
+  renderAnchorSelector String   @map("render_anchor_selector")
+  /// Character offsets inside the text of the selected element, not of the whole document.
+  renderAnchorStart    Int      @map("render_anchor_start")
+  renderAnchorEnd      Int      @map("render_anchor_end")
+  /// PII, like `problem` and `suggestion`: all three quote the CV.
+  anchorExcerpt        String   @map("anchor_excerpt")
+  /// `content` (scored by Jev) or `layout` (scored by fixed rules).
+  category             String
+  /// 0 to 10. Never from the LLM.
+  score                Int      @db.SmallInt
+  problem              String
+  suggestion           String
+  /// `llm` or `rule`: who wrote the prose.
+  source               String
+  /// `initial`, `continuation` or `major`.
+  origin               String
+  majorReason          String?  @map("major_reason")
+  createdAt            DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt            DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+  cvReview             CvReview @relation(fields: [cvReviewId], references: [id], onDelete: Cascade)
+  parentMarker         Marker?  @relation("MarkerChain", fields: [parentMarkerId], references: [id], onDelete: SetNull)
+  childMarkers         Marker[] @relation("MarkerChain")
+  critiqueItem         CritiqueItem?
+
+  @@index([cvReviewId])
+  @@index([parentMarkerId])
+  @@map("markers")
+}
+
+model CritiqueItem {
+  id                   String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  markerId             String     @unique @map("marker_id") @db.Uuid
+  userId               String     @map("user_id") @db.Uuid
+  /// The later version that judged this item. Set together with `status` and `evaluatedAt`.
+  evaluatedInVersionId String?    @map("evaluated_in_version_id") @db.Uuid
+  /// `open`, `fulfilled` or `not_fulfilled`: the system's judgement.
+  status               String     @default("open")
+  /// The user's own tick. It never replaces `status`.
+  userChecked          Boolean    @default(false) @map("user_checked")
+  evaluatedAt          DateTime?  @map("evaluated_at") @db.Timestamptz(3)
+  createdAt            DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt            DateTime   @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+  marker               Marker     @relation(fields: [markerId], references: [id], onDelete: Cascade)
+  user                 User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  evaluatedInVersion   CvVersion? @relation(fields: [evaluatedInVersionId], references: [id], onDelete: SetNull)
+
+  @@index([userId, status])
+  @@index([evaluatedInVersionId])
+  @@map("critique_items")
+}
+
+model IntakeProfile {
+  id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId            String   @unique @map("user_id") @db.Uuid
+  /// PII, like location and salary. Null means "not answered yet", never a guessed default.
+  targetRole        String?  @map("target_role")
+  experienceLevel   String?  @map("experience_level")
+  yearsExperience   Int?     @map("years_experience") @db.SmallInt
+  preferredLocation String?  @map("preferred_location")
+  expectedSalaryIdr Int?     @map("expected_salary_idr")
+  willingToRelocate Boolean? @map("willing_to_relocate")
+  /// Array of name, issuer and year.
+  certifications    Json     @default("[]")
+  /// Names of the fields that came from the CV. Kept when the user edits a value.
+  autofilledFields  Json     @default("[]") @map("autofilled_fields")
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+  user              User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("intake_profiles")
+}
+
+model JobPosting {
+  id                  String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  /// Null for `catalog` rows, which every signed-in user may read. Set for `manual` rows,
+  /// which only their owner may read, even when someone else pasted the same URL.
+  userId              String?    @map("user_id") @db.Uuid
+  scrapeRunId         String?    @map("scrape_run_id") @db.Uuid
+  origin              String
+  sourceSite          String?    @map("source_site")
+  /// Unique per catalog and per owner, through two partial indexes in the migration.
+  sourceUrl           String     @map("source_url")
+  title               String
+  companyName         String?    @map("company_name")
+  location            String?
+  employmentLevel     String?    @map("employment_level")
+  descriptionMarkdown String     @map("description_markdown")
+  requirements        Json       @default("[]")
+  benefits            Json       @default("[]")
+  isTech              Boolean?   @map("is_tech")
+  postedAt            DateTime?  @map("posted_at") @db.Timestamptz(3)
+  fetchedAt           DateTime   @default(now()) @map("fetched_at") @db.Timestamptz(3)
+  createdAt           DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt           DateTime   @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+  user                User?      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  analysisRuns        AnalysisRun[]
+  scrapeRun           ScrapeRun? @relation(fields: [scrapeRunId], references: [id], onDelete: SetNull)
+  searchResults       JobSearchResult[]
+
+  @@index([origin, postedAt(sort: Desc)])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([scrapeRunId])
+  @@map("job_postings")
+}
+
+model AnalysisRun {
+  id            String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId        String     @map("user_id") @db.Uuid
+  cvVersionId   String     @map("cv_version_id") @db.Uuid
+  jobPostingId  String     @map("job_posting_id") @db.Uuid
+  /// 0 to 10, from Jev only. Written together with `verdict`.
+  fitScore      Int?       @map("fit_score") @db.SmallInt
+  verdict       String?
+  /// PII: quotes the CV. Object with `hard` and `soft` lists.
+  gaps          Json?
+  status        String     @default("pending")
+  scoringModel  String?    @map("scoring_model")
+  latencyMs     Int?       @map("latency_ms")
+  failureReason String?    @map("failure_reason")
+  createdAt     DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime   @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+  user          User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  cvVersion     CvVersion  @relation(fields: [cvVersionId], references: [id], onDelete: Cascade)
+  jobPosting    JobPosting @relation(fields: [jobPostingId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([cvVersionId, jobPostingId])
+  @@index([jobPostingId])
+  @@map("analysis_runs")
+}
+
+model JobSearch {
+  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId         String    @map("user_id") @db.Uuid
+  cvVersionId    String    @map("cv_version_id") @db.Uuid
+  /// PII. A snapshot of what was searched, not a pointer to the intake profile.
+  queryParams    Json      @map("query_params")
+  status         String    @default("pending")
+  candidateCount Int       @default(0) @map("candidate_count")
+  resultCount    Int       @default(0) @map("result_count")
+  failureReason  String?   @map("failure_reason")
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+  user           User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  cvVersion      CvVersion @relation(fields: [cvVersionId], references: [id], onDelete: Cascade)
+  results        JobSearchResult[]
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([cvVersionId])
+  @@map("job_searches")
+}
+
+model JobSearchResult {
+  id           String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  jobSearchId  String     @map("job_search_id") @db.Uuid
+  jobPostingId String     @map("job_posting_id") @db.Uuid
+  fitScore     Int        @map("fit_score") @db.SmallInt
+  verdict      String
+  /// 1 is the best. Ordered by `fitScore` only, without gaps.
+  rank         Int        @db.SmallInt
+  lowScore     Boolean    @default(false) @map("low_score")
+  createdAt    DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime   @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+  jobSearch    JobSearch  @relation(fields: [jobSearchId], references: [id], onDelete: Cascade)
+  jobPosting   JobPosting @relation(fields: [jobPostingId], references: [id], onDelete: Cascade)
+
+  @@unique([jobSearchId, rank])
+  @@index([jobPostingId])
+  @@map("job_search_results")
+}
+
+model ScrapeRun {
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  /// Kept as null when the admin's account is deleted: a run is operational history.
+  triggeredByUserId String?   @map("triggered_by_user_id") @db.Uuid
+  /// `queued`, `running`, `succeeded` or `failed`. A partial unique index allows one open run.
+  status            String    @default("queued")
+  sites             Json      @default("[]")
+  sinceDays         Int       @default(30) @map("since_days") @db.SmallInt
+  postingsAdded     Int       @default(0) @map("postings_added")
+  postingsSkipped   Int       @default(0) @map("postings_skipped")
+  postingsPurged    Int       @default(0) @map("postings_purged")
+  startedAt         DateTime? @map("started_at") @db.Timestamptz(3)
+  finishedAt        DateTime? @map("finished_at") @db.Timestamptz(3)
+  error             String?
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+  triggeredBy       User?     @relation(fields: [triggeredByUserId], references: [id], onDelete: SetNull)
+  logEntries        ScrapeLogEntry[]
+  jobPostings       JobPosting[]
+
+  @@index([status, createdAt(sort: Desc)])
+  @@index([triggeredByUserId])
+  @@map("scrape_runs")
+}
+
+model ScrapeLogEntry {
+  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  scrapeRunId String    @map("scrape_run_id") @db.Uuid
+  /// Counts up from 1 within a run, without gaps: it is the polling cursor.
+  seq         Int
+  level       String
+  /// Read by admins. Never put CV text, tokens or credentials here.
+  message     String
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt   DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+  scrapeRun   ScrapeRun @relation(fields: [scrapeRunId], references: [id], onDelete: Cascade)
+
+  @@unique([scrapeRunId, seq])
+  @@index([scrapeRunId, createdAt])
+  @@map("scrape_log_entries")
 }
