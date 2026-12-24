@@ -1,0 +1,9 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+// The connection URL lives in prisma.config.ts; Prisma 7 no longer accepts it here.
+datasource db {
+  provider = "postgresql"
+}

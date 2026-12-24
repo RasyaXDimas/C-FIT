@@ -1,0 +1,6 @@
+.next
+next-env.d.ts
+src/generated
+package-lock.json
+playwright-report
+test-results

@@ -1,0 +1,1 @@
+-- Intentionally empty: proves `migrate deploy` works before the first table exists.
