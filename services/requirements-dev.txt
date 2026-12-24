@@ -1,0 +1,2 @@
+# Lint and format only, never installed in an image.
+ruff==0.17.8

@@ -1,0 +1,199 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: 22.23.2
+
+jobs:
+  web:
+    name: Web checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install dependencies
+        id: install
+        run: npm ci
+      # The lockfile is built here, with the same npm as the Docker image, so no
+      # developer machine has to run an install. Download the artifact and commit it.
+      - name: Build a lockfile when package.json changed
+        if: failure() && steps.install.outcome == 'failure'
+        run: npm install --package-lock-only --ignore-scripts
+      - uses: actions/upload-artifact@v7
+        if: failure() && steps.install.outcome == 'failure'
+        with:
+          name: package-lock
+          path: apps/web/package-lock.json
+
+      # Every check runs even when an earlier one fails, so one push shows all problems.
+      - name: Generate Prisma Client and route types
+        id: generate
+        run: npm run generate
+      - name: Type check
+        if: ${{ !cancelled() && steps.generate.outcome == 'success' }}
+        run: npm run typecheck
+      - name: Lint
+        if: ${{ !cancelled() && steps.generate.outcome == 'success' }}
+        run: npm run lint
+      - name: Format
+        if: ${{ !cancelled() && steps.generate.outcome == 'success' }}
+        run: npm run format:check
+      - name: Unit tests
+        if: ${{ !cancelled() && steps.generate.outcome == 'success' }}
+        run: npm test
+
+  services:
+    name: Service ${{ matrix.service }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [parser, matcher, scraper]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: services/**/requirements*.txt
+      - name: System packages for the parser
+        if: matrix.service == 'parser'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends poppler-utils tesseract-ocr tesseract-ocr-ind
+      - name: Install dependencies
+        run: pip install -r services/${{ matrix.service }}/requirements.txt -r services/requirements-dev.txt
+      - name: Lint and format
+        run: |
+          ruff check --config services/ruff.toml services/${{ matrix.service }}
+          ruff format --check --config services/ruff.toml services/${{ matrix.service }}
+      - name: Tests
+        if: ${{ !cancelled() }}
+        working-directory: services/${{ matrix.service }}
+        run: pytest
+
+  stack:
+    name: Compose stack
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - name: Write a throwaway .env
+        run: |
+          cp .env.example .env
+          set_var() { sed -i "s|^$1=.*|$1=$2|" .env; }
+          password=$(openssl rand -hex 16)
+          set_var AUTH_SECRET "$(openssl rand -base64 32)"
+          set_var CV_ENCRYPTION_KEY "$(openssl rand -base64 32)"
+          set_var INTERNAL_API_TOKEN "$(openssl rand -hex 32)"
+          set_var POSTGRES_PASSWORD "$password"
+          set_var DATABASE_URL "postgresql://cfitu:$password@db:5432/cfit?schema=public"
+          set_var ADMIN_EMAILS admin@example.com
+
+      # Nothing else would fail if a secret leaked into the wrong container (docker.md §6).
+      - name: Compose files keep ports and secrets where they belong
+        run: |
+          docker compose config --quiet
+          AUTH_URL=https://example.com docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+            config --format json > "$RUNNER_TEMP/prod.json"
+          jq -e '[.services | .db, .parser, .matcher, .scraper | .ports // [] | length] | add == 0' "$RUNNER_TEMP/prod.json"
+          jq -e '.networks.cfit_internal.internal == true' "$RUNNER_TEMP/prod.json"
+          jq -e '.services.web.environment | has("TYPESAFE_API_KEY") or has("ARILO_API_KEY") or has("FIRECRAWL_API_KEY") | not' "$RUNNER_TEMP/prod.json"
+          jq -e '[.services | .parser, .matcher, .scraper | .environment // {} | has("DATABASE_URL")] | any | not' "$RUNNER_TEMP/prod.json"
+
+      - name: Build images
+        run: docker compose build
+      - name: Start the stack
+        run: docker compose up -d
+      - name: Wait until web is healthy
+        run: timeout 120 bash -c 'until [ "$(docker inspect -f "{{.State.Health.Status}}" c-fit-web-1)" = healthy ]; do sleep 2; done'
+
+      - name: Health endpoints and migration
+        run: |
+          docker compose ps
+          for service in db parser matcher scraper; do
+            test "$(docker inspect -f '{{.State.Health.Status}}' "c-fit-$service-1")" = healthy
+          done
+          for port in 8001 8002 8003; do
+            curl -fsS "http://localhost:$port/health" | jq -e '. == {status: "ok"}'
+          done
+          curl -fsS http://localhost:3000/api/health | jq -e '. == {data: {status: "ok"}, error: null}'
+          test "$(docker inspect -f '{{.State.ExitCode}}' c-fit-migrate-1)" = 0
+          docker compose run --rm migrate npx prisma migrate status
+      - name: Service tests inside the images
+        run: |
+          for service in parser matcher scraper; do docker compose exec -T "$service" pytest; done
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Browser tests
+        working-directory: apps/web
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          npm run test:e2e
+
+      - name: Web survives a dead matcher
+        run: |
+          docker compose stop matcher
+          curl -fsS http://localhost:3000/api/health
+          docker compose start matcher
+      - name: Data survives a restart
+        run: |
+          sql() { docker compose exec -T db psql -U cfitu -d cfit -tAc "$1"; }
+          sql 'create table ci_probe as select 42 as x'
+          docker compose down
+          docker compose up -d
+          test "$(sql 'select x from ci_probe')" = 42
+          sql 'drop table ci_probe'
+      - name: An empty required variable stops web
+        run: |
+          AUTH_SECRET= docker compose up -d web || true
+          sleep 10
+          test "$(docker inspect -f '{{.State.Health.Status}}' c-fit-web-1)" != healthy
+          docker compose logs web --since 30s | grep AUTH_SECRET
+      - name: A broken migration keeps web down
+        run: |
+          docker compose down -v
+          mkdir -p "$RUNNER_TEMP/broken"
+          echo 'this is not sql;' > "$RUNNER_TEMP/broken/migration.sql"
+          printf 'services:\n  migrate:\n    volumes:\n      - %s:/app/prisma/migrations/99999999999999_broken:ro\n' \
+            "$RUNNER_TEMP/broken" > "$RUNNER_TEMP/broken.yml"
+          if docker compose -f docker-compose.yml -f "$RUNNER_TEMP/broken.yml" up -d; then
+            echo 'web started although the migration failed' && exit 1
+          fi
+          test -z "$(docker compose ps -q --status running web)"
+
+      - name: Container logs
+        if: failure()
+        run: |
+          docker compose ps -a
+          docker compose logs --no-color --tail 200
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: playwright
+          path: |
+            apps/web/playwright-report
+            apps/web/test-results
+          if-no-files-found: ignore

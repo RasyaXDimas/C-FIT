@@ -1,0 +1,223 @@
+# Dasar, dipakai langsung untuk dev. Produksi menambahkan docker-compose.prod.yml di atasnya.
+# Variabel wajib sengaja tanpa default: nilai kosong diteruskan apa adanya supaya validasi env
+# di `web` yang menghentikan start dan menyebut nama variabelnya.
+name: c-fit
+
+services:
+  db:
+    image: postgres:16.15-bookworm
+    restart: unless-stopped
+    # Image postgres tidak membaca POSTGRES_MAX_CONNECTIONS; nilainya harus lewat argumen server.
+    command: ["postgres", "-c", "max_connections=${POSTGRES_MAX_CONNECTIONS:-100}"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - cfit_pgdata:/var/lib/postgresql/data
+      - cfit_pgbackup:/backup
+    ports:
+      # hanya dev: dibutuhkan prisma studio & prisma migrate dev dari host.
+      # 127.0.0.1 saja supaya tidak terbuka ke LAN.
+      - "127.0.0.1:5432:5432"
+    networks:
+      - cfit_internal
+    healthcheck:
+      # -h 127.0.0.1 memaksa cek lewat TCP. Saat volume pertama kali dibuat, image postgres
+      # menyalakan server sementara yang hanya mendengar di unix socket; tanpa -h, `db` bisa
+      # dianggap sehat di fase itu dan `migrate` gagal menyambung.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  parser:
+    build:
+      context: ./services/parser
+      dockerfile: Dockerfile
+      additional_contexts:
+        # requirements-base.txt dipakai bersama tiga service dan berada di luar context ini
+        base: ./services
+    # hanya dev: --reload memantau mount di bawah. Di prod dihapus, yang jalan CMD image.
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8001", "--reload"]
+    restart: unless-stopped
+    environment:
+      # tidak ada satu pun kunci pihak ketiga di sini: parser tidak memanggil internet
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    volumes:
+      # hot reload di dev: kode di-mount, image hanya menyediakan runtime
+      - ./services/parser/app:/app/app:ro
+    ports:
+      - "127.0.0.1:8001:8001" # hanya dev; dihapus di prod oleh !reset
+    networks:
+      - cfit_internal
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
+
+  matcher:
+    build:
+      context: ./services/matcher
+      dockerfile: Dockerfile
+      additional_contexts:
+        base: ./services
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8002", "--reload"]
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      TYPESAFE_API_KEY: ${TYPESAFE_API_KEY}
+      TYPESAFE_MODEL: ${TYPESAFE_MODEL:-jev}
+      ARILO_API_KEY: ${ARILO_API_KEY}
+      ARILO_BASE_URL: ${ARILO_BASE_URL:-https://api.arilo.id/v1}
+      ARILO_MODEL: ${ARILO_MODEL:-deepseek-v4-flash}
+      ARILO_MAX_TOKENS: ${ARILO_MAX_TOKENS:-4096}
+    volumes:
+      - ./services/matcher/app:/app/app:ro
+    ports:
+      - "127.0.0.1:8002:8002" # hanya dev
+    networks:
+      # matcher memanggil TypeSafe (Jev) dan Arilo; itu alasan satu-satunya ia punya
+      # rute keluar. Tanpa cfit_egress, semua endpointnya gagal timeout.
+      - cfit_internal
+      - cfit_egress
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
+
+  scraper:
+    build:
+      context: ./services/scraper
+      dockerfile: Dockerfile
+      additional_contexts:
+        base: ./services
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8003", "--reload"]
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      FIRECRAWL_API_KEY: ${FIRECRAWL_API_KEY}
+      FIRECRAWL_SEARCH_LIMIT: ${FIRECRAWL_SEARCH_LIMIT:-20}
+      # alamat web untuk callback ingest; dikirim per permintaan oleh web,
+      # tetapi default ini yang dipakai selama pengembangan
+      WEB_INTERNAL_URL: ${WEB_INTERNAL_URL:-http://web:3000}
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN}
+      # TIDAK ADA DATABASE_URL: scraper melapor ke web, bukan menulis sendiri (DD-ARCH-02)
+    volumes:
+      - ./services/scraper/app:/app/app:ro
+    ports:
+      - "127.0.0.1:8003:8003" # hanya dev
+    networks:
+      # Firecrawl butuh rute keluar; callback ke web tetap lewat cfit_internal
+      - cfit_internal
+      - cfit_egress
+    # Docker mengirim SIGTERM lalu menunggu selama ini sebelum SIGKILL. Ingest katalog
+    # berjalan puluhan menit; ia tidak mungkin diselesaikan dalam hitungan detik, tetapi
+    # ia diberi ruang untuk menandai run gagal dan menutup koneksinya, bukan dipotong
+    # di tengah tulis.
+    stop_grace_period: 30s
+    healthcheck:
+      # hanya membuktikan proses hidup dan event loop tidak tersumbat.
+      # TIDAK memanggil Firecrawl dan TIDAK menunggu ingest selesai (DD-OPS-07).
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/health')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
+
+  # one-shot: menerapkan migration lalu keluar. Tidak melayani permintaan.
+  migrate:
+    build:
+      context: ./apps/web
+      dockerfile: Dockerfile
+      target: builder
+    environment:
+      DATABASE_URL: ${DATABASE_URL}
+      NODE_ENV: ${NODE_ENV:-development}
+    command: ["npx", "prisma", "migrate", "deploy"]
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+    networks:
+      - cfit_internal
+
+  web:
+    build:
+      context: ./apps/web
+      dockerfile: Dockerfile
+      target: runner
+    restart: unless-stopped
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DATABASE_URL: ${DATABASE_URL}
+      AUTH_SECRET: ${AUTH_SECRET}
+      AUTH_URL: ${AUTH_URL:-http://localhost:3000}
+      AUTH_TRUST_HOST: ${AUTH_TRUST_HOST:-true}
+      CV_ENCRYPTION_KEY: ${CV_ENCRYPTION_KEY}
+      # daftar email admin, dipisah koma
+      ADMIN_EMAILS: ${ADMIN_EMAILS}
+      # rahasia bersama dengan scraper untuk endpoint /api/internal/**
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN}
+      PARSER_URL: ${PARSER_URL:-http://parser:8001}
+      MATCHER_URL: ${MATCHER_URL:-http://matcher:8002}
+      SCRAPER_URL: ${SCRAPER_URL:-http://scraper:8003}
+      PARSER_TIMEOUT_TEXT_MS: ${PARSER_TIMEOUT_TEXT_MS:-6000}
+      PARSER_TIMEOUT_OCR_MS: ${PARSER_TIMEOUT_OCR_MS:-20000}
+      SCRAPE_TIMEOUT_MS: ${SCRAPE_TIMEOUT_MS:-3000}
+      SCORE_TIMEOUT_MS: ${SCORE_TIMEOUT_MS:-2000}
+      REVIEW_TIMEOUT_MS: ${REVIEW_TIMEOUT_MS:-30000}
+      RANK_TIMEOUT_MS: ${RANK_TIMEOUT_MS:-45000}
+      ANALYSIS_BUDGET_MS: ${ANALYSIS_BUDGET_MS:-10000}
+    volumes:
+      # berkas biner CV hidup di sini selama parsing, lalu dihapus (DD-DATA-01)
+      - cfit_web_tmp:/app/tmp
+    ports:
+      - "3000:3000"
+    networks:
+      # satu-satunya container di cfit_edge; ini yang menjadikannya pintu masuk tunggal
+      - cfit_edge
+      - cfit_internal
+    depends_on:
+      db:
+        condition: service_healthy
+      parser:
+        condition: service_healthy
+      matcher:
+        condition: service_healthy
+      scraper:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+
+volumes:
+  cfit_pgdata:
+  cfit_pgbackup:
+  cfit_web_tmp:
+
+networks:
+  # menghadap host; hanya web yang ada di sini. Jaringan ini harus tetap
+  # non-internal: container yang HANYA berada di jaringan internal tidak dapat
+  # mempublikasikan port ke host.
+  cfit_edge:
+    driver: bridge
+  # privat: di prod tanpa rute keluar dan tanpa jalur masuk dari host.
+  # `internal: true` TIDAK dipasang di sini. docker-compose.prod.yml yang menyalakannya,
+  # supaya port dev di atas tetap berfungsi.
+  cfit_internal:
+    driver: bridge
+  # satu-satunya jalan ke penyedia pihak ketiga (TypeSafe, Arilo, Firecrawl)
+  cfit_egress:
+    driver: bridge

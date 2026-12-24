@@ -1,0 +1,77 @@
+# Override produksi, dipakai BERSAMA berkas dasar dan tidak bisa berdiri sendiri:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+# ${VAR:?pesan} membuat Compose menolak start bila variabelnya kosong.
+# Pakai !reset / !override, bukan `[]`: Compose menggabungkan daftar, jadi `ports: []`
+# tidak menghapus apa pun dan port dev tetap terbuka.
+services:
+  db:
+    restart: always
+    ports: !reset [] # hapus publikasi 5432: database tidak boleh dijangkau dari host
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD wajib diisi}
+    healthcheck:
+      start_period: 30s
+    mem_limit: 2g
+
+  parser:
+    restart: always
+    command: !reset null # kembali ke CMD image, tanpa --reload
+    ports: !reset [] # service internal tidak di-expose
+    volumes: !reset [] # TIDAK ada mount kode: image yang berjalan adalah image yang di-build
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-warn}
+    cpus: "2.0"
+    mem_limit: 2g # poppler + tesseract + data bahasa Indonesia
+
+  matcher:
+    restart: always
+    command: !reset null
+    ports: !reset []
+    volumes: !reset []
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-warn}
+      TYPESAFE_API_KEY: ${TYPESAFE_API_KEY:?TYPESAFE_API_KEY wajib diisi}
+      ARILO_API_KEY: ${ARILO_API_KEY:?ARILO_API_KEY wajib diisi}
+    cpus: "1.0"
+    mem_limit: 512m
+
+  scraper:
+    restart: always
+    command: !reset null
+    ports: !reset []
+    volumes: !reset []
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-warn}
+      FIRECRAWL_API_KEY: ${FIRECRAWL_API_KEY:?FIRECRAWL_API_KEY wajib diisi}
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:?INTERNAL_API_TOKEN wajib diisi}
+    cpus: "1.0"
+    mem_limit: 512m
+
+  web:
+    restart: always
+    volumes: !override
+      - cfit_web_tmp:/app/tmp # tetap ada: berkas biner sementara
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL wajib diisi}
+      AUTH_SECRET: ${AUTH_SECRET:?AUTH_SECRET wajib diisi}
+      AUTH_URL: ${AUTH_URL:?AUTH_URL wajib diisi dengan URL publik}
+      AUTH_TRUST_HOST: "true"
+      CV_ENCRYPTION_KEY: ${CV_ENCRYPTION_KEY:?CV_ENCRYPTION_KEY wajib diisi}
+      ADMIN_EMAILS: ${ADMIN_EMAILS:?ADMIN_EMAILS wajib diisi}
+      INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:?INTERNAL_API_TOKEN wajib diisi}
+    cpus: "2.0"
+    mem_limit: 1g
+
+  migrate:
+    restart: "no"
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL wajib diisi}
+
+networks:
+  # Di produksi, cabut rute keluar cfit_internal. Semua port internal sudah dihapus
+  # dengan !reset di atas, jadi tidak ada yang hilang, dan containment egress
+  # untuk parser/db baru benar-benar berlaku di sini.
+  cfit_internal:
+    internal: true
