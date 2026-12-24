@@ -5,7 +5,10 @@ import { GET } from '@/app/api/health/route';
 const queryRaw = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/db', () => ({ prisma: { $queryRaw: queryRaw } }));
 
-beforeEach(() => queryRaw.mockReset());
+// Braces matter: Vitest runs a function returned from beforeEach as cleanup.
+beforeEach(() => {
+  queryRaw.mockReset();
+});
 
 it('answers ok when the database responds', async () => {
   queryRaw.mockResolvedValue([{ '?column?': 1 }]);
